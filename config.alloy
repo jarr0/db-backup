@@ -1,0 +1,201 @@
+local.file_match "local_files" {
+  path_targets = [{"__path__" = "/var/log/*.log"}]
+  sync_period = "5s"
+}
+
+loki.source.file "log_scrape" {
+  targets    = local.file_match.local_files.targets
+  forward_to = [loki.process.filter_logs.receiver]
+  tail_from_end = true
+}
+
+loki.process "filter_logs" {
+  stage.drop {
+      source = ""
+      expression  = ".*Connection closed by authenticating user root"
+      drop_counter_reason = "noisy"
+    }
+  forward_to = [loki.write.grafana_loki.receiver]
+}
+
+loki.write "grafana_loki" {
+  endpoint {
+    url = "http://localhost:3100/loki/api/v1/push"
+  }
+}
+
+// --------------- DB Backup Logs -----------------
+
+loki.source.file "postgres_backup_logs" {
+  targets = [
+    {
+      __path__ = "/var/log/postgres-backup/postgres_backup.log",
+      job      = "postgres-backup",
+      log_type = "default",
+      host     = env("HOSTNAME"),
+    },
+  ]
+  forward_to = [loki.process.postgres_backup_default.receiver]
+}
+
+loki.source.file "postgres_backup_summary_logs" {
+  targets = [
+    {
+      __path__ = "/var/log/postgres-backup/postgres_backup_summary.log",
+      job      = "postgres-backup-summary",
+      log_type = "summary",
+      host     = env("HOSTNAME"),
+    },
+  ]
+  forward_to = [loki.process.postgres_backup_summary.receiver]
+}
+
+loki.process "postgres_backup_default" {
+  forward_to = [loki.write.grafana_loki.receiver]
+
+  // Parse JSON log entries
+  stage.json {
+    expressions = {
+      timestamp = "timestamp",
+      level     = "level", 
+      message   = "message",
+      database  = "database",
+      module    = "module",
+      function  = "function",
+    }
+  }
+
+  // Add labels for operational logs
+  stage.labels {
+    values = {
+      level    = "",
+      database = "",
+      log_type = "default",
+    }
+  }
+}
+
+// Process summary logs (metrics and summaries)
+loki.process "postgres_backup_summary" {
+  forward_to = [loki.write.grafana_loki.receiver]
+
+  // Parse JSON log entries
+  stage.json {
+    expressions = {
+      timestamp           = "timestamp",
+      level              = "level",
+      message            = "message",
+      database           = "database",
+      backup_file        = "backup_file",
+      success            = "success",
+      duration_seconds   = "duration_seconds",
+      file_size_bytes    = "file_size_bytes",
+      file_size_human    = "file_size_human",
+      total_databases    = "total_databases",
+      successful_backups = "successful_backups",
+      failed_backups     = "failed_backups",
+      total_duration_seconds = "total_duration_seconds",
+      total_backup_size_bytes = "total_backup_size_bytes",
+    }
+  }
+
+  // Add labels for summary logs
+  stage.labels {
+    values = {
+      level    = "",
+      database = "",
+      success  = "",
+      log_type = "summary",
+    }
+  }
+
+  // Extract metrics for Prometheus (optional)
+  stage.metrics {
+    metric.gauge {
+      name        = "postgres_backup_duration_seconds"
+      description = "Duration of PostgreSQL backup in seconds"
+      source      = "duration_seconds"
+      action      = "set"
+    }
+    metric.gauge {
+      name        = "postgres_backup_file_size_bytes"
+      description = "Size of PostgreSQL backup file in bytes"
+      source      = "file_size_bytes"
+      action      = "set"
+    }
+    metric.counter {
+      name        = "postgres_backup_success_total"
+      description = "Total successful PostgreSQL backups"
+      source      = "successful_backups"
+      action      = "inc"
+      match_all   = true
+    }
+    metric.counter {
+      name        = "postgres_backup_failed_total"
+      description = "Total failed PostgreSQL backups"
+      source      = "failed_backups"
+      action      = "inc"
+      match_all   = true
+    }
+    metric.gauge {
+      name        = "postgres_backup_total_duration_seconds"
+      description = "Total duration of all PostgreSQL backups in seconds"
+      source      = "total_duration_seconds"
+      action      = "set"
+    }
+    metric.gauge {
+      name        = "postgres_backup_total_size_bytes"
+      description = "Total size of all PostgreSQL backup files in bytes"
+      source      = "total_backup_size_bytes"
+      action      = "set"
+    }
+    
+    // backup_file_size_bytes = {
+    //   type        = "gauge",
+    //   description = "Backup file size in bytes",
+    //   source      = "file_size_bytes",
+    //   max_idle_duration = "24h",
+    // }
+    
+    // backup_success_total = {
+    //   type        = "counter",
+    //   description = "Total successful backups",
+    //   source      = "",
+    //   action      = "inc",
+    //   match_all   = true,
+    // }
+  }
+}
+
+prometheus.scrape "postgres_backup_metrics" {
+  targets = [{"__address__" = "localhost:12345"}]
+  forward_to = [prometheus.remote_write.metrics_service.receiver]
+  scrape_interval = "15s"
+}
+
+
+// Tutorial 2 https://grafana.com/docs/alloy/latest/tutorials/send-metrics-to-prometheus/
+
+prometheus.exporter.unix "local_system" { }
+
+prometheus.scrape "scrape_metrics" {
+  targets         = prometheus.exporter.unix.local_system.targets
+  forward_to      = [prometheus.relabel.filter_metrics.receiver]
+  scrape_interval = "10s"
+}
+
+prometheus.relabel "filter_metrics" {
+  rule {
+    action        = "drop"
+    source_labels = ["env"]
+    regex         = "dev"
+  }
+
+  forward_to = [prometheus.remote_write.metrics_service.receiver]
+}
+
+prometheus.remote_write "metrics_service" {
+    endpoint {
+        url = "http://localhost:9090/api/v1/write"
+    }
+}
